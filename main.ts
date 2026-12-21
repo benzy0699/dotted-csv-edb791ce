@@ -1,90 +1,92 @@
-import { readFileSync, readdirSync, openSync, writeFileSync, closeSync } from "node:fs";
+import { readFileSync, readdirSync, writeFileSync, mkdirSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 
-type Field = {
-  path: string;
-  children: Record<string, Field>;
-  index?: number;
-};
-function field(path: string): Field {
-  return { path, children: Object.create(null) };
+// JSON.parse normally rounds large integers before the converter sees them.
+// Keep each original numeric token, including decimals and exponent notation.
+class ExactNumber {
+  readonly lexeme: string;
+  constructor(lexeme: string) { this.lexeme = lexeme; }
 }
-function csv(s: string) {
-  return /[",\r\n]/.test(s) ? '"' + s.replaceAll('"', '""') + '"' : s;
-}
+type JSONValue = null | boolean | string | ExactNumber | JSONValue[] | { [key: string]: JSONValue };
+type RecordValue = { [key: string]: JSONValue };
 
-function convert(input: string, output: string) {
-  const rows = JSON.parse(readFileSync(input, "utf8"));
-  const root = field("");
-  const columns = new Map<string, Field>();
-  const refs: Field[] = [];
-  const values: string[] = [];
-  const ends = new Uint32Array(rows.length);
-
-  // Intern each path segment once. Distinct paths can share a dotted name.
-  function visit(obj: Record<string, unknown>, parent: Field) {
-    for (const key in obj) {
-      const v = obj[key];
-      const node = parent.children[key] ??= field(parent === root ? key : parent.path + "." + key);
-      if (v !== null && typeof v === "object" && !Array.isArray(v)) {
-        visit(v as Record<string, unknown>, node);
-        continue;
+function parseLossless(source: string): JSONValue {
+  return JSON.parse(source, (_key, value, context?: { source?: string }) => {
+    if (typeof value === "number") {
+      if (typeof context?.source !== "string") {
+        throw new Error("This converter requires JSON.parse reviver source support (Node.js 22+).");
       }
-      if (node.index === undefined) {
-        node.index = -1;
-        columns.set(node.path, node);
-      }
-      if (v === null || v === "") continue;
-      refs.push(node);
-      values.push(typeof v === "string" ? csv(v) : Array.isArray(v) ? csv(JSON.stringify(v)) : String(v));
+      return new ExactNumber(context.source);
     }
-  }
-  for (let i = 0; i < rows.length; i++) {
-    visit(rows[i], root);
-    ends[i] = refs.length;
-  }
-  const names = [...columns.keys()].sort();
-  const width = names.length;
-  names.forEach((name, i) => columns.get(name)!.index = i);
-  const fd = openSync(output, "w");
-  const cells = new Array<string>(width);
-  const commas = ",".repeat(Math.max(0, width - 1));
-  let chunk = names.map(csv).join(",") + "\n";
-  let start = 0;
-  const used: number[] = [];
-  const ascending = (a: number, b: number) => a - b;
-  for (const end of ends) {
-    const sparse = width > 64 && (end - start) * 16 < width;
-    for (let j = start; j < end; j++) {
-      const col = refs[j];
-      const k = col.index === -1 ? (col.index = columns.get(col.path)!.index!) : col.index!;
-      cells[k] = values[j];
-      if (sparse) used.push(k);
-    }
-    if (sparse) {
-      let prev = 0;
-      for (const k of used.sort(ascending)) {
-        chunk += commas.slice(0, k - prev) + cells[k];
-        cells[k] = "";
-        prev = k;
-      }
-      chunk += commas.slice(prev) + "\n";
-      used.length = 0;
-    } else {
-      chunk += cells.join(",") + "\n";
-      cells.fill("");
-    }
-    start = end;
-    if (chunk.length >= 262144) {
-      writeFileSync(fd, chunk);
-      chunk = "";
-    }
-  }
-  writeFileSync(fd, chunk);
-  closeSync(fd);
+    return value;
+  });
 }
 
-const src = process.env.MAKEFUN_INPUT_DIR ?? process.argv[2] ?? "/input";
-const dst = process.env.MAKEFUN_OUTPUT_DIR ?? process.argv[3] ?? "/output";
-for (const file of readdirSync(src)) {
-  if (file.endsWith(".in")) convert(src + "/" + file, dst + "/" + file.slice(0,-3) + ".out");
+function isRecord(value: JSONValue): value is RecordValue {
+  return value !== null && typeof value === "object" && !(value instanceof ExactNumber) && !Array.isArray(value);
+}
+
+// Escape literal dots and backslashes BEFORE joining path segments. Distinct
+// JSON paths are now distinct CSV column names, even across different rows.
+function escapeSegment(segment: string): string {
+  return segment.replaceAll("\\", "\\\\").replaceAll(".", "\\.");
+}
+
+function csv(value: string): string {
+  return /[",\r\n]/.test(value) ? '"' + value.replaceAll('"', '""') + '"' : value;
+}
+
+function jsonText(value: JSONValue): string {
+  if (value instanceof ExactNumber) return value.lexeme;
+  if (Array.isArray(value)) return "[" + value.map(jsonText).join(",") + "]";
+  if (isRecord(value)) {
+    return "{" + Object.entries(value).map(([k, v]) => JSON.stringify(k) + ":" + jsonText(v)).join(",") + "}";
+  }
+  return JSON.stringify(value);
+}
+
+function flatten(row: RecordValue): Map<string, string> {
+  const fields = new Map<string, string>();
+  function visit(value: JSONValue, path: string[]) {
+    if (isRecord(value) && Object.keys(value).length > 0) {
+      for (const [key, child] of Object.entries(value)) {
+        if (key === "") throw new Error("Empty JSON keys are out of scope.");
+        visit(child, [...path, escapeSegment(key)]);
+      }
+      return;
+    }
+    const column = path.join(".");
+    if (fields.has(column)) throw new Error("Duplicate flattened column: " + column);
+    fields.set(column, value === null ? "" : typeof value === "string" ? value : jsonText(value));
+  }
+  for (const [key, value] of Object.entries(row)) {
+    if (key === "") throw new Error("Empty JSON keys are out of scope.");
+    visit(value, [escapeSegment(key)]);
+  }
+  return fields;
+}
+
+export function convertText(source: string): string {
+  const parsed = parseLossless(source);
+  if (!Array.isArray(parsed) || parsed.some(row => !isRecord(row))) {
+    throw new Error("Expected a JSON array of objects.");
+  }
+  const rows = parsed.map(row => flatten(row as RecordValue));
+  const columns = [...new Set(rows.flatMap(row => [...row.keys()]))].sort();
+  if (!columns.length) return ""; // empty datasets or objects with no fields
+  return [columns.map(csv).join(","), ...rows.map(row => columns.map(name => csv(row.get(name) ?? "")).join(","))].join("\n") + "\n";
+}
+
+export function convert(input: string, output: string): void {
+  writeFileSync(output, convertText(readFileSync(input, "utf8")), "utf8");
+}
+
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  const src = process.argv[2], dst = process.argv[3];
+  if (!src || !dst) throw new Error("Usage: node main.ts <input-folder> <output-folder>");
+  mkdirSync(dst, { recursive: true });
+  for (const file of readdirSync(src)) {
+    if (file.endsWith(".in")) convert(join(src, file), join(dst, file.slice(0, -3) + ".out"));
+  }
 }
